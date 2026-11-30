@@ -1,3 +1,16 @@
-site_name: Loop
-nav: [{ Overview: index.md }]
+site_name: Loop — the shared CI pipeline
+site_description: One reusable GitHub Actions workflow every Everesto application calls — what it does, how to use it, how to change it
+nav:
+  - Start here: index.md
+  - The pipeline, step by step: pipeline.md
+  - Inputs, outputs & stacks: reference.md
+  - Changing Loop safely: maintaining.md
+  - Design decisions: decisions.md
 plugins: [techdocs-core]
+markdown_extensions:
+  - admonition
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
