@@ -12,7 +12,7 @@ apiVersion: backstage.io/v1alpha1
 kind: Component
 metadata:
   name: loop-stages
-  tags: [platform, protected]
+  tags: [platform, ci, github-actions]   # = GitHub topics of the repo (Backstage access sync)
   title: Loop stages
   description: Reusable GitHub Actions stages (guard, install, semgrep, sonarqube, build-image, push-image, deploy-argocd)
   annotations:
