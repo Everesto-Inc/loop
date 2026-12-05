@@ -1,26 +1,43 @@
 # The pipeline, step by step
 
-Three jobs, always in this order. A later job never runs after an earlier one failed.
+Every check is its own job and they **all start at the same time**. Only SonarQube waits (for the tests' coverage),
+and only `publish` waits for everything. A run takes as long as its slowest job, not the sum of all of them.
 
 ```mermaid
-flowchart TB
-  subgraph guard["1 · Guard (always)"]
-    g0[check inputs<br/>stack ∈ python·java·docker · trivy ∈ enforce·report] --> g1[Gitleaks<br/>whole git history, redacted]
-    g1 --> g2[Trivy filesystem<br/>CRITICAL + HIGH, fixable only]
+flowchart LR
+  subgraph always["always"]
+    g[Gitleaks<br/>whole history]
+    d[Trivy filesystem<br/>CRITICAL + HIGH, fixable]
+    b[Image build linux/arm64<br/>GitHub Actions cache] --> bi[Trivy image]
   end
-  subgraph quality["2 · Quality (if tests or semgrep or sonarqube)"]
-    q1[set up Python / Java] --> q2[tests + coverage]
-    q2 --> q3[Semgrep p/default]
-    q3 --> q4[SonarQube + wait for quality gate]
+  subgraph switches["switches"]
+    t[tests + coverage] --> s[SonarQube<br/>quality gate]
+    l[lint<br/>ruff · hadolint]
+    sg[Semgrep]
   end
-  subgraph build["3 · Build (guard ok, quality ok or skipped)"]
-    b1[docker buildx linux/arm64<br/>tag sha-xxxxxxx] --> b2[Trivy image]
-    b2 --> b3{default branch,<br/>not a PR?}
-    b3 -->|yes| b4[push ghcr.io] --> b5[keep the last 5 versions]
-    b3 -->|no| b6[nothing published]
-  end
-  guard --> quality --> build
+  g & d & bi & s & l & sg --> p{all passed and<br/>default branch?}
+  p -->|yes| pub[publish: rebuild from cache<br/>push ghcr.io · keep last 5]
+  p -->|no| none[nothing published]
 ```
+
+| Job | Starts | Notes |
+|---|---|---|
+| Secrets (Gitleaks) | at once | also checks the inputs (stack, trivy) |
+| Dependencies (Trivy) | at once | `report` mode never fails |
+| Image (build + Trivy) | at once | buildx cache `type=gha,mode=max`, one cache per image — unchanged layers are not rebuilt |
+| Tests + coverage | at once (switch) | hands coverage (+ Java classes) to SonarQube as an artifact (kept 1 day) |
+| Lint | at once (switch) | python `ruff check` (your `pyproject.toml` rules) · `hadolint` errors on the Dockerfile · `lint-command` replaces ruff |
+| Code security (Semgrep) | at once (switch) | `p/default` |
+| Quality gate (SonarQube) | after the tests | never after failed tests; runs without coverage when tests are off |
+| Publish (ghcr.io) | after **all** of the above | default branch only; rebuilds from the cache the build job filled (every layer a hit) and pushes — the image that was scanned |
+
+## Faster runs from the app side (Backstage writes this into `ci.yml`)
+
+- **Docs only → no run:** changes to `docs/**`, `mkdocs.yml`, `catalog-info.yaml`, `*.md` start no pipeline
+  (push and pull request).
+- **New push cancels the old run:** one run per branch — pushing again cancels the run still going, on pull
+  requests and on `main`. A cancelled `main` run publishes nothing; the next one publishes an image that contains
+  both commits.
 
 ## What makes a run fail — and what doesn't
 
@@ -32,6 +49,7 @@ flowchart TB
 | Tests (java) | `mvn verify` fails | no tests (surefire passes) |
 | Semgrep | a finding of the `p/default` rules | switch off |
 | SonarQube | quality gate red | no `SONAR_TOKEN` (e.g. Dependabot PRs get no secrets) → skipped with a notice |
+| Lint | ruff finds a problem · hadolint finds an **error** in the Dockerfile | switch off · hadolint warnings |
 | Build | Dockerfile fails | — |
 
 ## Branches and pull requests
@@ -49,7 +67,8 @@ build job then sets up QEMU and still produces `linux/arm64` (slower).
 
 ## Reading a failed run
 
-1. Open the run → the **first red step** is the cause; later steps are only skipped.
+1. Open the run → the **red job** is the cause (jobs run side by side, so several can be red); `publish` is then
+   skipped — nothing was pushed.
 2. Gitleaks: the finding names file + commit (value redacted). Rotate the secret first — it's public already.
 3. Trivy: the table lists package, installed and fixed version. Bump the dependency; if no fix exists it won't fail.
 4. SonarQube: the step links to the project on sonar.everesto.live — open *New code*.

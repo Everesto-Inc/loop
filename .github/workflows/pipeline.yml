@@ -1,19 +1,25 @@
-# Loop pipeline (v1.1) — the whole CI of an application as ONE reusable workflow with switches.
+# Loop pipeline (v1.2) — the whole CI of an application as ONE reusable workflow with switches.
 # Every run ends the same way: a scanned linux/arm64 image in ghcr.io (pushed on the default branch only).
 #
 #   jobs:
 #     loop:
-#       uses: Everesto-Inc/loop/.github/workflows/pipeline.yml@<sha> # v1.1.0
-#       with: { stack: python, sonarqube: true, semgrep: false, trivy: enforce }
+#       uses: Everesto-Inc/loop/.github/workflows/pipeline.yml@<sha> # v1.2.0
+#       with: { stack: python, lint: true, sonarqube: true, semgrep: false, trivy: enforce }
 #       secrets: { SONAR_TOKEN: '${{ secrets.SONAR_TOKEN }}' }   # only what Loop needs — never `inherit` (least privilege)
 #       permissions: { contents: read, packages: write }
 #
 # Switches (Backstage → Edit pipeline flips them):
 #   tests      true  | false     install + tests + coverage
+#   lint       true  | false     python: ruff · every stack: hadolint on the Dockerfile (lint-command overrides the first)
 #   semgrep    true  | false     code security
 #   sonarqube  true  | false     quality gate (skipped with a notice when no SONAR_TOKEN, e.g. Dependabot PRs)
 #   trivy      enforce | report  dependency + image scans ALWAYS run; report = findings never fail (Backstage flags it)
 # Always on (not switchable): Gitleaks, Trivy scans, image build, push on the default branch.
+#
+# Speed (v1.2): every check is its own job and they all start at once — Gitleaks, Trivy deps, tests, lint, Semgrep
+# and the image build (+ Trivy image scan) run in parallel; SonarQube starts as soon as the tests hand over coverage.
+# The image build uses the GitHub Actions cache (mode=max: every layer, one cache per image). `publish` runs only when
+# ALL checks passed, rebuilds from that cache (every layer a hit) and pushes — nothing unchecked reaches ghcr.io.
 # Self-contained on purpose (like guard.yml): no references to other Loop refs, so one pinned SHA = one exact pipeline.
 name: loop-pipeline
 on:
@@ -22,6 +28,8 @@ on:
       stack: { type: string, required: true, description: 'python | java | docker (docker = no language step)' }
       tests: { type: boolean, default: true }
       test-command: { type: string, default: '', description: 'override the stack default test command' }
+      lint: { type: boolean, default: false }
+      lint-command: { type: string, default: '', description: 'override the stack default linter (hadolint still runs)' }
       python-version: { type: string, default: '3.12' }
       java-version: { type: string, default: '21' }
       semgrep: { type: boolean, default: false }
@@ -40,15 +48,16 @@ on:
     outputs:
       image: { description: Image without tag, value: '${{ jobs.build.outputs.image }}' }
       tag: { description: 'Image tag (sha-<7>)', value: '${{ jobs.build.outputs.tag }}' }
-      pushed: { description: "'true' when the image was pushed", value: '${{ jobs.build.outputs.pushed }}' }
+      pushed: { description: "'true' when the image was pushed", value: '${{ jobs.publish.outputs.pushed }}' }
 permissions:
   contents: read
 env:
   TRIVY_EXIT: "${{ inputs.trivy == 'report' && '0' || '1' }}"
 
 jobs:
-  guard:
-    name: Guard (Gitleaks + Trivy deps)
+  # ---------------------------------------------------------------- always (the security minimum bar)
+  gitleaks:
+    name: Secrets (Gitleaks)
     runs-on: ${{ inputs.runner }}
     steps:
       - name: Check inputs
@@ -57,36 +66,75 @@ jobs:
           case "$STACK" in python|java|docker) ;; *) echo "::error::stack must be python, java or docker (got '$STACK')"; exit 1;; esac
           case "$TRIVY" in enforce|report) ;; *) echo "::error::trivy must be enforce or report (got '$TRIVY')"; exit 1;; esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { fetch-depth: 0 }
+        with: { fetch-depth: 0 }   # the whole history is scanned
       - name: Secrets in code (Gitleaks)
         run: docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1 git /repo --redact --no-banner --exit-code 1
+
+  trivy-deps:
+    name: Dependencies (Trivy)
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Vulnerable dependencies (Trivy, ${{ inputs.trivy }})
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with: { scan-type: fs, scan-ref: ., severity: 'CRITICAL,HIGH', ignore-unfixed: true, exit-code: '${{ env.TRIVY_EXIT }}' }
       - if: inputs.trivy == 'report'
         run: echo "::warning::Trivy is in REPORT mode — vulnerabilities are shown but do not fail the build"
 
-  quality:
-    name: Tests · Semgrep · SonarQube
-    needs: guard
-    if: inputs.tests || inputs.semgrep || inputs.sonarqube
+  build:
+    name: Image (build + Trivy)
     runs-on: ${{ inputs.runner }}
-    env:
-      HAS_TOKEN: "${{ secrets.SONAR_TOKEN != '' }}"   # secrets can't be used in `if:` — via env
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      tag: ${{ steps.meta.outputs.tag }}
+      scope: ${{ steps.meta.outputs.scope }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { fetch-depth: 0 }   # SonarQube needs history for new-code detection
-      - if: inputs.tests && inputs.stack == 'python'
+      - id: meta
+        env: { IMAGE: '${{ inputs.image }}' }
+        run: |
+          [ -n "$IMAGE" ] || IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "scope=${IMAGE##*/}" >> "$GITHUB_OUTPUT"   # one build cache per image (a monorepo builds several)
+      - if: runner.arch != 'ARM64'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build image (linux/arm64, cached)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          platforms: linux/arm64
+          build-args: ${{ inputs.build-args }}
+          load: true
+          push: false
+          tags: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+          cache-from: type=gha,scope=${{ steps.meta.outputs.scope }}
+          cache-to: type=gha,scope=${{ steps.meta.outputs.scope }},mode=max
+      - name: Scan image (Trivy, ${{ inputs.trivy }})
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with: { image-ref: '${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}', severity: 'CRITICAL,HIGH', ignore-unfixed: true, exit-code: '${{ env.TRIVY_EXIT }}' }
+      - if: inputs.trivy == 'report'
+        run: echo "::warning::Trivy (image) in REPORT mode — findings do not fail the build"
+
+  # ---------------------------------------------------------------- switches
+  tests:
+    name: Tests + coverage
+    if: inputs.tests
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: inputs.stack == 'python'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: '${{ inputs.python-version }}', cache: pip }
-      - if: inputs.tests && inputs.stack == 'python'
+      - if: inputs.stack == 'python'
         run: pip install -r requirements.txt $( [ -f requirements-dev.txt ] && echo -r requirements-dev.txt )
-      - if: inputs.tests && inputs.stack == 'java'
+      - if: inputs.stack == 'java'
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with: { distribution: temurin, java-version: '${{ inputs.java-version }}', cache: maven }
       # no tests written → skipped (notice) · tests fail → stop · pytest missing → installed (notice)
       - name: Tests + coverage
-        if: inputs.tests
         env: { STACK: '${{ inputs.stack }}', CMD: '${{ inputs.test-command }}' }
         run: |
           if [ -n "$CMD" ]; then eval "$CMD"; exit $?; fi
@@ -106,66 +154,114 @@ jobs:
             *)
               echo "::notice::stack $STACK — no default tests (set test-command to run some)" ;;
           esac
+      # coverage (+ java classes) for the SonarQube job — the marker file keeps every path relative to the repo root
+      - name: Hand coverage to SonarQube
+        if: inputs.sonarqube
+        run: touch .loop-coverage-root
+      - if: inputs.sonarqube
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: loop-coverage
+          retention-days: 1
+          if-no-files-found: ignore
+          include-hidden-files: true
+          path: |
+            .loop-coverage-root
+            **/coverage.xml
+            **/lcov.info
+            **/jacoco*.xml
+            **/target/classes/**
+            **/target/site/jacoco/**
+
+  lint:
+    name: Lint
+    if: inputs.lint
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Lint code
+        env: { STACK: '${{ inputs.stack }}', CMD: '${{ inputs.lint-command }}' }
+        run: |
+          if [ -n "$CMD" ]; then eval "$CMD"; exit $?; fi
+          case "$STACK" in
+            python) pipx run ruff check --output-format=github . ;;   # rules from pyproject.toml / ruff.toml when present
+            *) echo "::notice::stack $STACK — no default linter (set lint-command to run one); the Dockerfile is linted below" ;;
+          esac
+      - name: Lint Dockerfile (hadolint)
+        env: { DOCKERFILE: '${{ inputs.context }}/${{ inputs.dockerfile }}' }
+        run: |
+          [ -f "$DOCKERFILE" ] || { echo "::notice::no $DOCKERFILE — hadolint skipped"; exit 0; }
+          docker run --rm -i hadolint/hadolint:v2.15.1 hadolint --failure-threshold error - < "$DOCKERFILE"
+
+  semgrep:
+    name: Code security (Semgrep)
+    if: inputs.semgrep
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Code security (Semgrep)
-        if: inputs.semgrep
         run: pipx run semgrep scan --config p/default --error --metrics=off ${{ inputs.semgrep-args }}
+
+  sonarqube:
+    name: Quality gate (SonarQube)
+    needs: tests
+    # waits for the tests' coverage; runs without it when tests are switched off — never after failed tests
+    if: always() && inputs.sonarqube && (needs.tests.result == 'success' || needs.tests.result == 'skipped')
+    runs-on: ${{ inputs.runner }}
+    env:
+      HAS_TOKEN: "${{ secrets.SONAR_TOKEN != '' }}"   # secrets can't be used in `if:` — via env
+    steps:
       - name: SonarQube skipped
-        if: inputs.sonarqube && env.HAS_TOKEN != 'true'
+        if: env.HAS_TOKEN != 'true'
         run: echo "::notice::SonarQube skipped — no SONAR_TOKEN (Dependabot PRs get no secrets)"
+      - if: env.HAS_TOKEN == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0 }   # SonarQube needs history for new-code detection
+      - if: env.HAS_TOKEN == 'true' && needs.tests.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true   # no coverage written (e.g. no tests yet) → analysis without coverage
+        with: { name: loop-coverage, path: . }
       - name: Quality gate (SonarQube)
-        if: inputs.sonarqube && env.HAS_TOKEN == 'true'
+        if: env.HAS_TOKEN == 'true'
         env: { SONAR_TOKEN: '${{ secrets.SONAR_TOKEN }}', SONAR_HOST_URL: 'https://sonar.everesto.live' }
         uses: SonarSource/sonarqube-scan-action@59202af334b4ba7b5db01b701b8e79f8b3bef0f4 # v8.5.0
         with: { args: '-Dsonar.qualitygate.wait=true ${{ inputs.sonar-args }}' }
 
-  build:
-    name: Build + scan image (push on main)
-    needs: [guard, quality]
-    # quality may be skipped (all switches off) — build anyway, but never after a failure
-    if: always() && needs.guard.result == 'success' && (needs.quality.result == 'success' || needs.quality.result == 'skipped')
+  # ---------------------------------------------------------------- publish (default branch only, everything green)
+  publish:
+    name: Publish (ghcr.io)
+    needs: [gitleaks, trivy-deps, build, tests, lint, semgrep, sonarqube]
+    # switched-off checks are 'skipped' — any failure or cancel stops the publish
+    if: >-
+      always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+      && github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ${{ inputs.runner }}
     permissions: { contents: read, packages: write }
     outputs:
-      image: ${{ steps.meta.outputs.image }}
-      tag: ${{ steps.meta.outputs.tag }}
       pushed: ${{ steps.push.outcome == 'success' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - id: meta
-        env: { IMAGE: '${{ inputs.image }}' }
-        run: |
-          [ -n "$IMAGE" ] || IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
-          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
-          echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
       - if: runner.arch != 'ARM64'
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Build image (linux/arm64)
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with: { registry: ghcr.io, username: '${{ github.actor }}', password: '${{ github.token }}' }
+      # same Dockerfile + the cache the build job just filled → every layer is a cache hit (the image that was scanned)
+      - name: Push to ghcr.io
+        id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ inputs.context }}
           file: ${{ inputs.dockerfile }}
           platforms: linux/arm64
           build-args: ${{ inputs.build-args }}
-          load: true
-          push: false
-          tags: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
-      - name: Scan image (Trivy, ${{ inputs.trivy }})
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with: { image-ref: '${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}', severity: 'CRITICAL,HIGH', ignore-unfixed: true, exit-code: '${{ env.TRIVY_EXIT }}' }
-      - if: inputs.trivy == 'report'
-        run: echo "::warning::Trivy (image) in REPORT mode — findings do not fail the build"
-      # push only from the default branch — pull requests build + scan, but publish nothing
-      - name: Push to ghcr.io
-        id: push
-        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-        env: { TOKEN: '${{ github.token }}', REF: '${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}' }
-        run: |
-          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push "$REF"
-          echo "### Published \`$REF\`" >> "$GITHUB_STEP_SUMMARY"
-      - name: Keep the last ${{ inputs.keep }} versions
-        if: steps.push.outcome == 'success'
+          push: true
+          provenance: false
+          tags: ${{ needs.build.outputs.image }}:${{ needs.build.outputs.tag }}
+          cache-from: type=gha,scope=${{ needs.build.outputs.scope }}
+      - env: { REF: '${{ needs.build.outputs.image }}:${{ needs.build.outputs.tag }}' }
+        run: echo "### Published \`$REF\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the last ${{ inputs.keep }} versions   # of THIS image (a monorepo publishes several packages)
         continue-on-error: true
         uses: actions/delete-package-versions@e5bc658cc4c965c472efe991f8beea3981499c55 # v5.0.0
-        with: { package-name: '${{ github.event.repository.name }}', package-type: container, min-versions-to-keep: '${{ inputs.keep }}', token: '${{ github.token }}' }
+        with: { package-name: '${{ needs.build.outputs.scope }}', package-type: container, min-versions-to-keep: '${{ inputs.keep }}', token: '${{ github.token }}' }

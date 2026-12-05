@@ -26,6 +26,7 @@ flowchart LR
 
 | Version | Change |
 |---|---|
+| v1.2.0 | every check its own job, all in parallel (Gitleaks, Trivy deps, tests, lint, Semgrep, image build + Trivy); SonarQube right after the tests (coverage handed over); build cached in GitHub Actions (`mode=max`, one cache per image); `publish` only after everything passed (rebuild from cache + push); new `lint` / `lint-command` switch; old versions pruned per image |
 | v1.1.2 | tests: no tests = skipped, failing test = stop, pytest auto-installed |
 | v1.1.1 | static build job name; docs pass `SONAR_TOKEN` explicitly |
 | v1.1.0 | `pipeline.yml` with switches + Trivy enforce/report |

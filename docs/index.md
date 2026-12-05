@@ -39,6 +39,7 @@ jobs:
 | Switch | Values | Turns on |
 |---|---|---|
 | `tests` | `true` · `false` | install + tests + coverage |
+| `lint` | `true` · `false` | ruff (python) + hadolint (Dockerfile); `lint-command` for other stacks |
 | `semgrep` | `true` · `false` | code security scan |
 | `sonarqube` | `true` · `false` | quality gate (needs `SONAR_TOKEN`, set by Backstage) |
 | `trivy` | `enforce` · `report` | scans **always** run; `report` = findings never fail (Backstage flags the app) |
@@ -57,4 +58,4 @@ Flip switches from Backstage (*Edit pipeline*) — it commits the change for you
 
 !!! note "Loop v1.0 (stage by stage)"
     Older apps call `guard.yml` + composite actions in `stages/` one by one. It still works; Backstage's *Edit
-    pipeline* adds/removes stages for them. New and imported apps use v1.1.
+    pipeline* adds/removes stages for them. New and imported apps use v1.2.

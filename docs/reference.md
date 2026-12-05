@@ -7,6 +7,8 @@
 | `stack` | string | **required** | `python` · `java` · `docker` (docker = no language step; use `test-command`) |
 | `tests` | bool | `true` | run install + tests + coverage |
 | `test-command` | string | `''` | replaces the stack's default test command (e.g. `npm ci && npm test`, `bash ci/test.sh`) |
+| `lint` | bool | `false` | python: `ruff check` · every stack: `hadolint` on the Dockerfile (errors fail) |
+| `lint-command` | string | `''` | replaces the stack's default linter (e.g. `npx eslint .`); hadolint still runs |
 | `python-version` | string | `3.12` | for `stack: python` |
 | `java-version` | string | `21` | for `stack: java` (Temurin, Maven cache) |
 | `semgrep` | bool | `false` | Semgrep `p/default`, fails on findings |
@@ -33,11 +35,11 @@
 
 ## Stack defaults
 
-| Stack | Setup | Default tests |
-|---|---|---|
-| `python` | `setup-python` + `pip install -r requirements.txt [-r requirements-dev.txt]` | `python -m pytest --cov=. --cov-report=xml` |
-| `java` | `setup-java` Temurin + Maven cache | `mvn -B -ntp verify` |
-| `docker` | none | none — set `test-command` (React apps: `npm ci && npm test`; multi-service: a script) |
+| Stack | Setup | Default tests | Default lint |
+|---|---|---|---|
+| `python` | `setup-python` + `pip install -r requirements.txt [-r requirements-dev.txt]` | `python -m pytest --cov=. --cov-report=xml` | `ruff check` (+ hadolint) |
+| `java` | `setup-java` Temurin + Maven cache | `mvn -B -ntp verify` | hadolint only — set `lint-command` |
+| `docker` | none | none — set `test-command` (React apps: `npm ci && npm test`; multi-service: a script) | hadolint only — set `lint-command` |
 
 ## Real examples
 
